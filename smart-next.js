@@ -17,12 +17,15 @@
     window.smart_next_plugin_loaded = true;
 
     var CONFIG = {
-        NEXT_SECONDS_LEFT: 90,      // За сколько секунд до конца предлагать следующую серию
-        INTRO_MIN_TIME: 3,          // С какой секунды показывать «Пропустить заставку»
-        INTRO_MAX_WINDOW: 210,      // Первые 3.5 минуты серии, где активен пропуск заставки
-        DEFAULT_INTRO_SKIP: 85,     // Стандартный прыжок через заставку (сек)
-        LEARN_MIN_JUMP: 25,         // Ручная перемотка вперёд в этом диапазоне считается пропуском заставки
-        LEARN_MAX_JUMP: 140,
+        NEXT_DEFAULT_TIME: 60,      // За сколько секунд до конца предлагать следующую серию (меняется в настройках)
+        INTRO_MIN_TIME: 3,          // С какой секунды показывать «Пропустить заставку», пока сериал не изучен
+        INTRO_MAX_WINDOW: 240,      // До какой секунды показывать, пока сериал не изучен
+        INTRO_MARGIN: 20,           // Изученный сериал: кнопка видна за 20 с до самого раннего начала заставки и 20 с после позднего
+        INTRO_LEARN_LIMIT: 420,     // Перемотки, начатые позже 7-й минуты, заставкой не считаем
+        DEFAULT_INTRO_SKIP: 60,     // Прыжок через заставку, пока длина не изучена (сек)
+        LEARN_MIN_JUMP: 15,         // Ручная перемотка вперёд в этом диапазоне считается пропуском заставки
+        LEARN_MAX_JUMP: 150,
+        CORRECTION_WINDOW: 25000,   // Если в течение 25 с после пропуска ты подправил позицию — запоминаем поправку
         RESUME_THRESHOLD: 30,       // Если серия продолжается с позиции дальше этой — заставку не предлагаем
         TRACKS_DELAY: 400,          // Задержка перед автовыбором дорожек (Tizen не любит переключение сразу)
         PRELOAD_DEFAULT: true,      // Предзагрузка следующей серии в TorrServer (меняется в настройках Lampa)
@@ -31,6 +34,7 @@
 
     var SETTING_PRELOAD = 'smart_next_preload';
     var SETTING_PRELOAD_TIME = 'smart_next_preload_time';
+    var SETTING_NEXT_TIME = 'smart_next_next_time';
 
     var STORAGE_KEY = 'smart_next_prefs_v2';
 
@@ -55,6 +59,11 @@
             nextDismissed: false,
             preloadTriggered: false,
             lastTime: 0,
+            seekFrom: null,         // позиция, с которой началась текущая серия перемоток
+            seekTo: 0,              // куда пришла перемотка
+            seekAt: 0,              // время последнего шага перемотки (Date.now)
+            skipPress: null,        // {from, at} — когда нажали «Пропустить заставку» (для поправки)
+            tracksFromPanel: false, // дорожки пришли через панель (транскодирование TorrServer)
 
             tracks: null,           // массив аудиодорожек из события 'tracks'
             subs: null,             // массив субтитров из события 'subs'
@@ -107,8 +116,37 @@
     }
 
     function getIntroStep() {
-        var step = parseInt(getShowPref(currentShowId).introStep, 10);
+        var pref = getShowPref(currentShowId);
+        var step = parseInt(pref.introLen || pref.introStep, 10);
         return step > 0 ? step : CONFIG.DEFAULT_INTRO_SKIP;
+    }
+
+    // Окно, в котором показывается кнопка. Пока сериал не изучен — первые 4 минуты,
+    // потом — вокруг тех мест, где заставка начиналась в прошлых сериях.
+    function getIntroWindow() {
+        var starts = getShowPref(currentShowId).introStarts;
+        if (Array.isArray(starts) && starts.length) {
+            var min = Math.min.apply(null, starts);
+            var max = Math.max.apply(null, starts);
+            return {
+                from: Math.max(CONFIG.INTRO_MIN_TIME, min - CONFIG.INTRO_MARGIN),
+                to: max + CONFIG.INTRO_MARGIN
+            };
+        }
+        return { from: CONFIG.INTRO_MIN_TIME, to: CONFIG.INTRO_MAX_WINDOW };
+    }
+
+    function addIntroStart(t) {
+        if (!currentShowId || !(t >= 0)) return;
+        var starts = getShowPref(currentShowId).introStarts;
+        starts = Array.isArray(starts) ? starts.slice(-5) : [];
+        starts.push(Math.round(t));
+        saveShowPref(currentShowId, 'introStarts', starts);
+    }
+
+    function saveIntroLen(len) {
+        len = Math.round(len);
+        if (len >= 10 && len <= 180) saveShowPref(currentShowId, 'introLen', len);
     }
 
     /* ---------------- Определение сериала ---------------- */
@@ -186,6 +224,11 @@
         return v === true || v === 'true';
     }
 
+    function getNextTime() {
+        var v = parseInt(readSetting(SETTING_NEXT_TIME, CONFIG.NEXT_DEFAULT_TIME), 10);
+        return v > 0 ? v : CONFIG.NEXT_DEFAULT_TIME;
+    }
+
     function getPreloadTime() {
         var v = parseInt(readSetting(SETTING_PRELOAD_TIME, CONFIG.PRELOAD_DEFAULT_TIME), 10);
         return v > 0 ? v : CONFIG.PRELOAD_DEFAULT_TIME;
@@ -235,6 +278,19 @@
                 component: 'smart_next',
                 name: 'Smart Next',
                 icon: '<svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="M4 5v14l9-7zM13 5v14l9-7z"/></svg>'
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'smart_next',
+                param: {
+                    name: SETTING_NEXT_TIME,
+                    type: 'select',
+                    values: { '20': '20 с', '30': '30 с', '45': '45 с', '60': '1 мин', '90': '1.5 мин', '120': '2 мин' },
+                    'default': String(CONFIG.NEXT_DEFAULT_TIME)
+                },
+                field: {
+                    name: 'Кнопка «Следующая серия»',
+                    description: 'За сколько до конца серии её показывать'
+                }
             });
             Lampa.SettingsApi.addParam({
                 component: 'smart_next',
@@ -305,7 +361,16 @@
         return el;
     }
 
+    var promptShownAt = 0;
+
+    // Страховка: кнопку обновляет каждый тик timeupdate. Если тики прекратились (пауза, смена потока,
+    // выход из плеера без события) — через 3 с кнопка скрывается сама и не «зависает» на экране.
+    setInterval(function () {
+        if (promptMode && Date.now() - promptShownAt > 3000) hidePrompt();
+    }, 1000);
+
     function showPrompt(mode, labelText, keyHint) {
+        promptShownAt = Date.now();
         var el = createOverlay();
         el.firstChild.textContent = labelText;
         el.lastChild.textContent = '[' + keyHint + ']';
@@ -351,7 +416,12 @@
     }
 
     function executeSkipIntro() {
+        var video = getVideoEl();
+        var from = video && !isNaN(video.currentTime) ? video.currentTime : ep.lastTime;
+
         ep.introSkipped = true;
+        ep.skipPress = { from: from, at: Date.now() };
+        addIntroStart(from); // нажал — значит, заставка началась здесь
         hidePrompt();
         seekForward(getIntroStep());
     }
@@ -408,6 +478,12 @@
         }
         // 2) по позиции, если метки пустые
         if (!d.label && typeof d.pos === 'number' && list[d.pos]) return list[d.pos];
+        // 3) хотя бы тот же язык (в другой серии описание дорожки может немного отличаться)
+        if (d.lang) {
+            for (i = 0; i < list.length; i++) {
+                if (norm(list[i].language) === d.lang && !isCommentary(list[i]) && !isForcedSub(list[i])) return list[i];
+            }
+        }
         return null;
     }
 
@@ -454,7 +530,31 @@
     }
 
     function trackText(t) {
-        return norm(t.label) + ' ' + norm(t.title) + ' ' + norm(t.name);
+        return norm(t.label) + ' ' + norm(t.title) + ' ' + norm(t.name) + ' ' + norm(t.language);
+    }
+
+    // При транскодировании TorrServer язык приходит уже переведённым: «Английский», «Русский»
+    function isEnglish(t) {
+        var lang = norm(t.language);
+        var text = trackText(t);
+        return lang === 'en' || lang === 'eng' || text.indexOf('eng') !== -1 || text.indexOf('англ') !== -1;
+    }
+
+    function isRussian(t) {
+        var lang = norm(t.language);
+        var text = trackText(t);
+        return lang === 'ru' || lang === 'rus' || text.indexOf('rus') !== -1 || text.indexOf('рус') !== -1;
+    }
+
+    function isCommentary(t) {
+        var text = trackText(t);
+        return text.indexOf('comment') !== -1 || text.indexOf('коммент') !== -1;
+    }
+
+    function isForcedSub(t) {
+        var text = trackText(t);
+        return t.forced === true || text.indexOf('forced') !== -1 || text.indexOf('форс') !== -1 ||
+               text.indexOf('надпис') !== -1 || text.indexOf('sign') !== -1;
     }
 
     function pickBestAudio(tracks) {
@@ -469,13 +569,10 @@
 
         for (var j = 0; j < tracks.length; j++) {
             var t = tracks[j];
-            var lang = norm(t.language);
             var text = trackText(t);
-            var isComment = text.indexOf('comment') !== -1 || text.indexOf('коммент') !== -1;
-            var isEng = lang === 'en' || lang === 'eng' || text.indexOf('eng') !== -1 ||
-                        text.indexOf('orig') !== -1 || text.indexOf('ориг') !== -1;
+            var isEng = isEnglish(t) || text.indexOf('orig') !== -1 || text.indexOf('ориг') !== -1;
 
-            if (isEng && !isComment) {
+            if (isEng && !isCommentary(t)) {
                 applyAudioTrack(tracks, t);
                 return;
             }
@@ -502,20 +599,9 @@
 
         for (var j = 0; j < list.length; j++) {
             var s = list[j];
-            var lang = norm(s.language);
-            var text = trackText(s);
-
-            var isForced = s.forced === true ||
-                           text.indexOf('forced') !== -1 ||
-                           text.indexOf('форс') !== -1 ||
-                           text.indexOf('надпис') !== -1 ||
-                           text.indexOf('sign') !== -1;
-
-            var isRus = lang === 'ru' || lang === 'rus' || text.indexOf('rus') !== -1 || text.indexOf('рус') !== -1;
-            var isEng = lang === 'en' || lang === 'eng' || text.indexOf('eng') !== -1 || text.indexOf('анг') !== -1;
-
-            if (isRus && !isForced && !rusFull) rusFull = s;
-            if (isEng && !isForced && !engFull) engFull = s;
+            if (isForcedSub(s)) continue;
+            if (isRussian(s) && !rusFull) rusFull = s;
+            if (isEnglish(s) && !engFull) engFull = s;
         }
 
         if (rusFull) applySubTrack(list, rusFull);
@@ -589,30 +675,63 @@
 
     /* ---------------- Инициализация ---------------- */
 
+    // Завершилась серия перемоток from → to (стрелками пульта Lampa перематывает шагами,
+    // поэтому шаги склеиваются в одну перемотку, пока не возобновится обычное воспроизведение).
+    function finishSeek(from, to) {
+        // Поправка сразу после нажатия «Пропустить заставку»: запоминаем, куда на самом деле надо было прыгать
+        if (ep.skipPress && Date.now() - ep.skipPress.at < CONFIG.CORRECTION_WINDOW) {
+            var len = to - ep.skipPress.from;
+            if (Math.abs(len - getIntroStep()) < 1.5) return; // это наш собственный прыжок, а не поправка
+            saveIntroLen(len);
+            ep.skipPress = null; // учитываем только одну поправку
+            return;
+        }
+        if (ep.introSkipped) return;
+
+        var jump = to - from;
+        if (from >= 1 && from <= CONFIG.INTRO_LEARN_LIMIT && jump >= CONFIG.LEARN_MIN_JUMP && jump <= CONFIG.LEARN_MAX_JUMP) {
+            saveIntroLen(jump);
+            addIntroStart(from);
+            ep.introSkipped = true;
+            if (promptMode === 'intro') hidePrompt();
+        }
+    }
+
+    function trackSeeks(current) {
+        var now = Date.now();
+        var delta = current - ep.lastTime;
+
+        if (ep.lastTime > 0 && (delta > 2.5 || delta < -1.5)) {
+            if (ep.seekFrom === null) ep.seekFrom = ep.lastTime;
+            ep.seekTo = current;
+            ep.seekAt = now;
+        } else if (ep.seekFrom !== null && now - ep.seekAt > 1500) {
+            var from = ep.seekFrom;
+            ep.seekFrom = null;
+            finishSeek(from, ep.seekTo); // точка, куда перемотали, а не текущая (видео уже успело проиграть ~1.5 с)
+        }
+        ep.lastTime = current;
+    }
+
     function onTimeUpdate(e) {
-        if (!e || !e.duration || !isFinite(e.duration) || e.duration < 300) return;
+        if (!e || !e.duration || !isFinite(e.duration) || e.duration < 300) {
+            if (promptMode) hidePrompt();
+            return;
+        }
 
         var current = e.current || 0;
         var duration = e.duration;
         var remaining = duration - current;
 
-        watchManualTrackChanges();
-
-        // Обучение: пользователь в начале серии сам перемотал вперёд на 25–140 сек.
-        // lastTime >= 2 отсекает первый скачок при старте/восстановлении позиции.
-        if (!ep.introSkipped && current <= CONFIG.INTRO_MAX_WINDOW + 30 && ep.lastTime >= 2) {
-            var jump = current - ep.lastTime;
-            if (jump >= CONFIG.LEARN_MIN_JUMP && jump <= CONFIG.LEARN_MAX_JUMP) {
-                saveShowPref(currentShowId, 'introStep', Math.round(jump));
-                ep.introSkipped = true;
-                if (promptMode === 'intro') hidePrompt();
-            }
-        }
-        ep.lastTime = current;
+        try {
+            watchManualTrackChanges();
+            trackSeeks(current);
+        } catch (err) {}
 
         // 1. Окно пропуска заставки
-        if (duration >= 600 && current >= CONFIG.INTRO_MIN_TIME && current <= CONFIG.INTRO_MAX_WINDOW &&
-            !ep.introSkipped && !ep.introDismissed) {
+        var win = getIntroWindow();
+        if (duration >= 600 && current >= win.from && current <= win.to &&
+            !ep.introSkipped && !ep.introDismissed && ep.seekFrom === null) {
             showPrompt('intro', 'Пропустить заставку (+' + getIntroStep() + ' с)', 'OK');
             return;
         }
@@ -621,7 +740,7 @@
         if (remaining > 0 && remaining <= getPreloadTime()) triggerTorrServerPreload();
 
         // 2. Окно следующей серии
-        if (remaining > 0 && remaining <= CONFIG.NEXT_SECONDS_LEFT && !ep.nextDismissed && hasNextEpisode()) {
+        if (remaining > 0 && remaining <= getNextTime() && !ep.nextDismissed && hasNextEpisode()) {
             showPrompt('next', 'Следующая серия', 'OK');
             return;
         }
@@ -642,8 +761,18 @@
         if (tl && tl.time > CONFIG.RESUME_THRESHOLD) ep.introSkipped = true;
     }
 
-    function onTracks(e) {
+    function onTracks(e, fromPanel) {
         if (!e || !e.tracks || !e.tracks.length) return;
+
+        // При транскодировании TorrServer реальный список дорожек Lampa кладёт прямо в панель,
+        // а событие 'tracks' приносит единственную дорожку HLS-потока — её игнорируем.
+        if (fromPanel) {
+            ep.tracksFromPanel = true;
+        } else if (ep.tracksFromPanel) {
+            return;
+        }
+        if (e.tracks === ep.tracks) return; // тот же список пришёл и событием, и через панель
+
         ep.tracks = e.tracks;
         ep.audioReady = false;
         clearTimeout(ep.audioTimer);
@@ -676,10 +805,25 @@
         hidePrompt();
     }
 
+    function hookPanelTracks() {
+        var panel = Lampa.PlayerPanel;
+        if (!panel || typeof panel.setTracks !== 'function' || panel.smartNextHooked) return;
+        var original = panel.setTracks;
+        panel.setTracks = function (tracks) {
+            var result = original.apply(this, arguments);
+            try {
+                if (tracks && tracks.length) onTracks({ tracks: tracks }, true);
+            } catch (e) {}
+            return result;
+        };
+        panel.smartNextHooked = true;
+    }
+
     function initPlugin() {
         if (!window.Lampa || !Lampa.Player || !Lampa.PlayerVideo) return;
 
         addSettings();
+        hookPanelTracks();
 
         // window + capture: срабатывает раньше обработчика Lampa (он висит на window без capture)
         window.addEventListener('keydown', onKeyDown, true);
