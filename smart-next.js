@@ -1,7 +1,7 @@
 /*
  * Smart Next — плагин для Lampa (рассчитан на Samsung Tizen, работает и на других платформах).
  *
- * - Кнопка «Пропустить заставку» в начале эпизода (стрелка Вправо на пульте).
+ * - Кнопка «Пропустить заставку» в начале эпизода (OK или стрелка Вправо на пульте).
  * - Кнопка «Следующая серия» в конце эпизода (OK на пульте).
  * - Автовыбор аудио: оригинальная английская дорожка без комментариев.
  * - Автовыбор субтитров: полные русские, иначе полные английские (без forced/надписей).
@@ -282,8 +282,16 @@
             'box-shadow: 0 8px 24px rgba(0,0,0,0.65)',
             'display: none',
             'align-items: center',
-            'pointer-events: none'
+            'pointer-events: auto',
+            'cursor: pointer'
         ].join(';');
+
+        // Клик мышью/тачпадом (например, с пульта на телефоне)
+        el.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (promptMode === 'intro') executeSkipIntro();
+            else if (promptMode === 'next') executeNextEpisode();
+        });
 
         var label = document.createElement('span');
         var hint = document.createElement('span');
@@ -552,8 +560,8 @@
         var handled = false;
 
         if (promptMode === 'intro') {
-            // Стрелка Вправо — не мешает кнопке OK/Пауза
-            if (code === KEY.RIGHT) {
+            // OK — как «нажать на кнопку» (интуитивно), Вправо — оставлен как запасной вариант
+            if (code === KEY.OK || code === KEY.RIGHT) {
                 executeSkipIntro();
                 handled = true;
             } else if (isBack) {
@@ -605,7 +613,7 @@
         // 1. Окно пропуска заставки
         if (duration >= 600 && current >= CONFIG.INTRO_MIN_TIME && current <= CONFIG.INTRO_MAX_WINDOW &&
             !ep.introSkipped && !ep.introDismissed) {
-            showPrompt('intro', 'Пропустить заставку (+' + getIntroStep() + ' с)', '→');
+            showPrompt('intro', 'Пропустить заставку (+' + getIntroStep() + ' с)', 'OK');
             return;
         }
 
