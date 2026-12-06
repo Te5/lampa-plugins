@@ -5,6 +5,7 @@
  * - Кнопка «Следующая серия» в конце эпизода (OK на пульте).
  * - Автовыбор аудио: оригинальная английская дорожка без комментариев.
  * - Автовыбор субтитров: полные русские, иначе полные английские (без forced/надписей).
+ * - Предзагрузка следующей серии в TorrServer (включается в Настройки → Smart Next).
  * - Для каждого сериала запоминает ручной выбор аудио, субтитров и длину прыжка через заставку.
  *
  * Код намеренно на ES5: старые Tizen (2016–2018) не понимают стрелочные функции, let/const и т.п.
@@ -24,8 +25,12 @@
         LEARN_MAX_JUMP: 140,
         RESUME_THRESHOLD: 30,       // Если серия продолжается с позиции дальше этой — заставку не предлагаем
         TRACKS_DELAY: 400,          // Задержка перед автовыбором дорожек (Tizen не любит переключение сразу)
-        ENABLE_PRELOAD: false       // Ставить true только если TorrServer вынесен на ПК/NAS
+        PRELOAD_DEFAULT: true,      // Предзагрузка следующей серии в TorrServer (меняется в настройках Lampa)
+        PRELOAD_DEFAULT_TIME: 180   // За сколько секунд до конца начинать предзагрузку
     };
+
+    var SETTING_PRELOAD = 'smart_next_preload';
+    var SETTING_PRELOAD_TIME = 'smart_next_preload_time';
 
     var STORAGE_KEY = 'smart_next_prefs_v2';
 
@@ -164,21 +169,94 @@
         return false;
     }
 
+    /* ---------------- Предзагрузка следующей серии (TorrServer) ---------------- */
+
+    function readSetting(name, def) {
+        try {
+            var v = Lampa.Storage.get(name, String(def));
+            if (v === '' || v === null || typeof v === 'undefined') return def;
+            return v;
+        } catch (e) {
+            return def;
+        }
+    }
+
+    function isPreloadEnabled() {
+        var v = readSetting(SETTING_PRELOAD, CONFIG.PRELOAD_DEFAULT);
+        return v === true || v === 'true';
+    }
+
+    function getPreloadTime() {
+        var v = parseInt(readSetting(SETTING_PRELOAD_TIME, CONFIG.PRELOAD_DEFAULT_TIME), 10);
+        return v > 0 ? v : CONFIG.PRELOAD_DEFAULT_TIME;
+    }
+
+    // Ссылка TorrServer вида http://ip:8090/stream/file.mkv?link=HASH&index=2&play
+    // превращается в ...&index=2&preload: сервер скачает начало файла в кеш и ответит без отдачи видео.
+    function buildPreloadUrl(url) {
+        if (typeof url !== 'string') return null; // у онлайн-источников url бывает функцией
+        if (url.indexOf('/stream/') === -1 || url.indexOf('link=') === -1) return null; // не TorrServer
+        var q = url.indexOf('?');
+        if (q === -1) return null;
+
+        var parts = url.slice(q + 1).split('&');
+        var out = [];
+        for (var i = 0; i < parts.length; i++) {
+            var name = parts[i].split('=')[0];
+            if (!parts[i] || name === 'play' || name === 'preload' || name === 'stat' || name === 'm3u') continue;
+            out.push(parts[i]);
+        }
+        out.push('preload');
+        return url.slice(0, q + 1) + out.join('&');
+    }
+
     function triggerTorrServerPreload() {
-        if (!CONFIG.ENABLE_PRELOAD || ep.preloadTriggered || !hasNextEpisode()) return;
+        if (ep.preloadTriggered || !isPreloadEnabled() || !hasNextEpisode()) return;
         ep.preloadTriggered = true;
         try {
             var list = Lampa.PlayerPlaylist.get();
             var pos = Lampa.PlayerPlaylist.position();
             var nextItem = list[pos + 1];
-            // У части источников url — функция (ленивая загрузка), такие пропускаем
-            if (nextItem && typeof nextItem.url === 'string' && nextItem.url.indexOf('/stream') !== -1) {
-                var preloadUrl = nextItem.url.replace(/([?&])play(=|&|$)/, '$1preload$2');
-                if (preloadUrl === nextItem.url) return; // нечего заменять — не дёргаем поток повторно
-                var xhr = new XMLHttpRequest();
-                xhr.open('GET', preloadUrl, true);
-                xhr.send();
-            }
+            var preloadUrl = nextItem && buildPreloadUrl(nextItem.url);
+            if (!preloadUrl) return;
+
+            // Ответ не нужен: TorrServer держит запрос, пока качает, а потом просто закрывает его
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', preloadUrl, true);
+            xhr.timeout = 10 * 60 * 1000;
+            xhr.send();
+        } catch (e) {}
+    }
+
+    function addSettings() {
+        if (!Lampa.SettingsApi || typeof Lampa.SettingsApi.addParam !== 'function') return;
+        try {
+            Lampa.SettingsApi.addComponent({
+                component: 'smart_next',
+                name: 'Smart Next',
+                icon: '<svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="M4 5v14l9-7zM13 5v14l9-7z"/></svg>'
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'smart_next',
+                param: { name: SETTING_PRELOAD, type: 'trigger', 'default': CONFIG.PRELOAD_DEFAULT },
+                field: {
+                    name: 'Предзагрузка следующей серии',
+                    description: 'Заранее подкачивает начало следующей серии в TorrServer, чтобы она стартовала без ожидания'
+                }
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'smart_next',
+                param: {
+                    name: SETTING_PRELOAD_TIME,
+                    type: 'select',
+                    values: { '60': '1 мин', '180': '3 мин', '300': '5 мин', '600': '10 мин' },
+                    'default': String(CONFIG.PRELOAD_DEFAULT_TIME)
+                },
+                field: {
+                    name: 'Когда начинать предзагрузку',
+                    description: 'За сколько минут до конца текущей серии'
+                }
+            });
         } catch (e) {}
     }
 
@@ -531,9 +609,11 @@
             return;
         }
 
+        // Предзагрузка следующей серии — не зависит от того, показана ли кнопка
+        if (remaining > 0 && remaining <= getPreloadTime()) triggerTorrServerPreload();
+
         // 2. Окно следующей серии
         if (remaining > 0 && remaining <= CONFIG.NEXT_SECONDS_LEFT && !ep.nextDismissed && hasNextEpisode()) {
-            triggerTorrServerPreload();
             showPrompt('next', 'Следующая серия', 'OK');
             return;
         }
@@ -590,6 +670,8 @@
 
     function initPlugin() {
         if (!window.Lampa || !Lampa.Player || !Lampa.PlayerVideo) return;
+
+        addSettings();
 
         // window + capture: срабатывает раньше обработчика Lampa (он висит на window без capture)
         window.addEventListener('keydown', onKeyDown, true);
