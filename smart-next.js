@@ -30,7 +30,10 @@
         DEFAULT_INTRO_SKIP: 60,     // Прыжок через заставку, пока длина не изучена (сек)
         LEARN_MIN_JUMP: 15,         // Ручная перемотка вперёд в этом диапазоне считается пропуском заставки
         LEARN_MAX_JUMP: 150,
-        CORRECTION_WINDOW: 25000,   // Если в течение 25 с после пропуска ты подправил позицию — запоминаем поправку
+        CORRECTION_WINDOW: 25000,
+        INTRO_AUTOHIDE: 30,         // «Пропустить заставку» сама скрывается после 30 с показа (секунды видео)
+        CONTINUE_MAX_SHOWS: 15,     // Сколько сериалов помнить в «Продолжить просмотр»
+        CONTINUE_DONE_PERCENT: 90,  // Серия досмотрена на 90% — «Продолжить» включит следующую   // Если в течение 25 с после пропуска ты подправил позицию — запоминаем поправку
         RESUME_THRESHOLD: 30,       // Если серия продолжается с позиции дальше этой — заставку не предлагаем
         TRACKS_DELAY: 400,          // Задержка перед автовыбором дорожек (Tizen не любит переключение сразу)
         PRELOAD_DEFAULT: true,      // Предзагрузка следующей серии в TorrServer (меняется в настройках Lampa)
@@ -43,6 +46,7 @@
     var SETTING_AUTO_NEXT = 'smart_next_auto_next';
 
     var STORAGE_KEY = 'smart_next_prefs_v2';
+    var CONTINUE_KEY = 'smart_next_continue_v1';
 
     var KEY = {
         OK: 13,
@@ -63,7 +67,8 @@
             introDismissed: false,
             introSkipped: false,    // true = больше не предлагать и не обучаться в этом эпизоде
             nextDismissed: false,
-            nextShownPos: null,     // позиция в серии, когда появилась кнопка (от неё считается отсчёт)
+            nextShownPos: null,
+            introShownPos: null,    // позиция, когда появилась «Пропустить заставку» (для автоскрытия)     // позиция в серии, когда появилась кнопка (от неё считается отсчёт)
             preloadTriggered: false,
             lastTime: 0,
             seekFrom: null,         // позиция, с которой началась текущая серия перемоток
@@ -158,7 +163,7 @@
 
     /* ---------------- Определение сериала ---------------- */
 
-    function resolveShowId(data) {
+    function resolveCard(data) {
         var card = null;
         if (data) card = data.card || data.movie || null;
 
@@ -168,6 +173,11 @@
                 if (act) card = act.card || act.movie || null;
             } catch (e) {}
         }
+        return card;
+    }
+
+    function resolveShowId(data) {
+        var card = resolveCard(data);
 
         if (card) {
             if (card.id) return (card.name || card.original_name ? 'tv_' : 'movie_') + card.id;
@@ -408,8 +418,17 @@
         // Полоска обратного отсчёта по нижнему краю кнопки
         var bar = document.createElement('div');
         bar.style.cssText = 'position:absolute;left:0;bottom:0;height:3px;width:0;background:rgba(255,255,255,0.75);';
+        // «Скрыть»: на пульте это Back, мышью/тачпадом — клик по крестику
+        var close = document.createElement('span');
+        close.textContent = 'Back ✕';
+        close.style.cssText = 'opacity:0.6;font-size:13px;margin-left:12px;padding-left:12px;border-left:1px solid rgba(255,255,255,0.35);';
+        close.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            dismissPrompt();
+        });
         el.appendChild(label);
         el.appendChild(hint);
+        el.appendChild(close);
         el.appendChild(bar);
         overlayLabel = label;
         overlayHint = hint;
@@ -705,7 +724,230 @@
         }
     }
 
+    /* ---------------- «Продолжить просмотр» ---------------- */
+
+    function getContinueList() {
+        var raw;
+        try {
+            raw = Lampa.Storage.get(CONTINUE_KEY, '[]');
+        } catch (e) {
+            return [];
+        }
+        if (typeof raw === 'string') {
+            try {
+                raw = JSON.parse(raw);
+            } catch (e) {
+                raw = [];
+            }
+        }
+        return Array.isArray(raw) ? raw : [];
+    }
+
+    function saveContinueList(list) {
+        try {
+            Lampa.Storage.set(CONTINUE_KEY, list);
+        } catch (e) {}
+    }
+
+    function isTorrentUrl(url) {
+        return typeof url === 'string' && (url.indexOf('/stream/') !== -1 || url.indexOf('/gst/') !== -1);
+    }
+
+    // Из ссылки TorrServer достаём хеш торрента, номер файла и имя файла
+    function parseTorrentUrl(url) {
+        if (!isTorrentUrl(url)) return null;
+        var m;
+        var index = (m = /[?&]index=(\d+)/.exec(url)) ? parseInt(m[1], 10) : null;
+        var hash = null;
+        var fname = 'video';
+        if ((m = /\/gst\/([^\/?]+)\//.exec(url))) hash = decodeURIComponent(m[1]);
+        if ((m = /[?&]link=([^&]+)/.exec(url))) hash = decodeURIComponent(m[1]);
+        if ((m = /\/stream\/([^?]+)/.exec(url))) fname = decodeURIComponent(m[1]);
+        if (!hash || index === null) return null;
+        return { hash: hash, index: index, fname: fname };
+    }
+
+    // Ссылку собираем заново под текущие настройки (сменился IP сервера, включили/выключили транскодирование)
+    function rebuildUrl(url) {
+        var t = parseTorrentUrl(url);
+        try {
+            if (t && Lampa.Torserver && typeof Lampa.Torserver.stream === 'function') {
+                return Lampa.Torserver.stream(t.fname, t.hash, t.index);
+            }
+        } catch (e) {}
+        return url;
+    }
+
+    function slimTimeline(tl) {
+        if (!tl || !tl.hash) return undefined;
+        return { hash: tl.hash, time: tl.time || 0, duration: tl.duration || 0, percent: tl.percent || 0 };
+    }
+
+    // Из элемента плейлиста оставляем только то, что можно сохранить и потом передать в плеер
+    function slimItem(item) {
+        var out = { title: item.title || '', url: item.url };
+        var keys = ['season', 'episode', 'thumbnail', 'torrent_hash'];
+        for (var i = 0; i < keys.length; i++) {
+            if (item[keys[i]] !== undefined && typeof item[keys[i]] !== 'function') out[keys[i]] = item[keys[i]];
+        }
+        var tl = slimTimeline(item.timeline);
+        if (tl) out.timeline = tl;
+        return out;
+    }
+
+    function slimCard(card) {
+        if (!card) return null;
+        var out = {};
+        var keys = ['id', 'name', 'original_name', 'title', 'original_title', 'poster_path', 'source'];
+        for (var i = 0; i < keys.length; i++) {
+            if (card[keys[i]] !== undefined) out[keys[i]] = card[keys[i]];
+        }
+        return out;
+    }
+
+    // Запоминаем, что и откуда сейчас смотрим (только торренты: у онлайн-источников ссылки одноразовые)
+    function rememberContinue(data) {
+        if (!data || !currentShowId || !isTorrentUrl(data.url)) return;
+
+        var playlist = (data.playlist && data.playlist.length ? data.playlist : null) ||
+                       (Lampa.PlayerPlaylist && Lampa.PlayerPlaylist.get()) || [];
+        var items = [];
+        var position = 0;
+        for (var i = 0; i < playlist.length; i++) {
+            if (!isTorrentUrl(playlist[i].url)) continue;
+            if (playlist[i].url === data.url) position = items.length;
+            items.push(slimItem(playlist[i]));
+        }
+        if (!items.length) {
+            items.push(slimItem(data));
+            position = 0;
+        }
+
+        var card = slimCard(resolveCard(data));
+        var entry = {
+            id: currentShowId,
+            name: (card && (card.name || card.title)) || data.title || '',
+            card: card,
+            torrent_hash: data.torrent_hash,
+            position: position,
+            playlist: items,
+            updated: Date.now()
+        };
+
+        var list = getContinueList();
+        var out = [entry];
+        for (var j = 0; j < list.length && out.length < CONFIG.CONTINUE_MAX_SHOWS; j++) {
+            if (list[j] && list[j].id !== currentShowId) out.push(list[j]);
+        }
+        saveContinueList(out);
+    }
+
+    function freshTimeline(tl) {
+        if (!tl || !tl.hash) return tl;
+        try {
+            if (Lampa.Timeline && typeof Lampa.Timeline.view === 'function') {
+                var v = Lampa.Timeline.view(tl.hash);
+                if (v) return { hash: tl.hash, time: v.time || 0, duration: v.duration || 0, percent: v.percent || 0 };
+            }
+        } catch (e) {}
+        return tl;
+    }
+
+    function formatTime(sec) {
+        sec = Math.round(sec || 0);
+        var h = Math.floor(sec / 3600);
+        var m = Math.floor((sec % 3600) / 60);
+        var s = sec % 60;
+        var mm = (h && m < 10 ? '0' : '') + m;
+        return (h ? h + ':' : '') + mm + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    // Какую серию включать: ту, на которой остановился, а если она досмотрена — следующую
+    function resumeTarget(entry) {
+        var pos = Math.min(entry.position || 0, entry.playlist.length - 1);
+        var tl = freshTimeline(entry.playlist[pos].timeline);
+        if (tl && tl.percent >= CONFIG.CONTINUE_DONE_PERCENT && pos < entry.playlist.length - 1) {
+            pos++;
+            tl = freshTimeline(entry.playlist[pos].timeline);
+        }
+        return { pos: pos, timeline: tl };
+    }
+
+    function playContinue(entry) {
+        var target = resumeTarget(entry);
+        var playlist = [];
+        for (var i = 0; i < entry.playlist.length; i++) {
+            var it = JSON.parse(JSON.stringify(entry.playlist[i]));
+            it.url = rebuildUrl(it.url);
+            if (it.timeline) it.timeline = freshTimeline(it.timeline);
+            playlist.push(it);
+        }
+
+        var data = JSON.parse(JSON.stringify(playlist[target.pos]));
+        data.playlist = playlist;
+        if (entry.torrent_hash) data.torrent_hash = entry.torrent_hash;
+        if (entry.card) data.card = entry.card; // чтобы плагин узнал сериал, даже если запуск не из карточки
+
+        Lampa.Player.play(data);
+        Lampa.Player.playlist(playlist);
+    }
+
+    function openContinueMenu() {
+        var list = getContinueList().filter(function (e) {
+            return e && e.playlist && e.playlist.length;
+        });
+        var enabled = Lampa.Controller.enabled().name;
+
+        if (!list.length) {
+            if (Lampa.Noty) Lampa.Noty.show('Пока нечего продолжать: начни смотреть сериал из торрента');
+            return;
+        }
+
+        Lampa.Select.show({
+            title: 'Продолжить просмотр',
+            items: list.map(function (entry) {
+                var target = resumeTarget(entry);
+                var item = entry.playlist[target.pos];
+                var where = item.season && item.episode ? 'S' + item.season + 'E' + item.episode : (item.title || '');
+                var time = target.timeline && target.timeline.time > 5 ? ' · с ' + formatTime(target.timeline.time) : ' · с начала';
+                return { title: entry.name || 'Без названия', subtitle: where + time, entry: entry };
+            }),
+            onSelect: function (a) {
+                Lampa.Controller.toggle(enabled);
+                playContinue(a.entry);
+            },
+            onBack: function () {
+                Lampa.Controller.toggle(enabled);
+            }
+        });
+    }
+
+    function addContinueMenuItem() {
+        if (!window.$ || $('.menu [data-action="smart_next_continue"]').length) return;
+        var item = $('<li class="menu__item selector" data-action="smart_next_continue">' +
+            '<div class="menu__ico"><svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">' +
+            '<path d="M8 5v14l11-7z"/></svg></div>' +
+            '<div class="menu__text">Продолжить просмотр</div></li>');
+        item.on('hover:enter', openContinueMenu);
+        var list = $('.menu .menu__list').eq(0);
+        if (!list.length) return;
+        // Ставим вторым пунктом, сразу после «Главная»
+        var first = list.children().eq(0);
+        if (first.length) first.after(item);
+        else list.append(item);
+    }
+
     /* ---------------- Пульт ---------------- */
+
+    function dismissPrompt() {
+        if (promptMode === 'intro') {
+            ep.introDismissed = true;
+        } else if (promptMode === 'next') {
+            ep.nextDismissed = true;
+            learnNextDismissed();
+        }
+        hidePrompt();
+    }
 
     function onKeyDown(e) {
         if (!promptMode) return;
@@ -721,8 +963,7 @@
                 executeSkipIntro();
                 handled = true;
             } else if (isBack) {
-                ep.introDismissed = true;
-                hidePrompt();
+                dismissPrompt();
                 handled = true;
             }
         } else if (promptMode === 'next') {
@@ -730,9 +971,7 @@
                 executeNextEpisode();
                 handled = true;
             } else if (isBack) {
-                ep.nextDismissed = true;
-                learnNextDismissed();
-                hidePrompt();
+                dismissPrompt();
                 handled = true;
             }
         }
@@ -803,8 +1042,13 @@
         var win = getIntroWindow();
         if (duration >= 600 && current >= win.from && current <= win.to &&
             !ep.introSkipped && !ep.introDismissed && ep.seekFrom === null) {
-            showPrompt('intro', 'Пропустить заставку (+' + getIntroStep() + ' с)', 'OK');
-            return;
+            if (ep.introShownPos === null || current < ep.introShownPos) ep.introShownPos = current;
+            if (current - ep.introShownPos > CONFIG.INTRO_AUTOHIDE) {
+                ep.introDismissed = true; // повисела 30 с — убираем, чтобы не мозолила глаза
+            } else {
+                showPrompt('intro', 'Пропустить заставку (+' + getIntroStep() + ' с)', 'OK');
+                return;
+            }
         }
 
         // Предзагрузка следующей серии — не зависит от того, показана ли кнопка
@@ -840,6 +1084,10 @@
         hidePrompt();
 
         currentShowId = resolveShowId(data || (Lampa.Player.playdata && Lampa.Player.playdata()));
+
+        try {
+            rememberContinue(data);
+        } catch (e) {}
 
         // Продолжение просмотра с середины — заставку не предлагаем и прыжок восстановления не «учим»
         var tl = data && data.timeline;
@@ -909,6 +1157,7 @@
 
         addSettings();
         hookPanelTracks();
+        addContinueMenuItem();
 
         // window + capture: срабатывает раньше обработчика Lampa (он висит на window без capture)
         window.addEventListener('keydown', onKeyDown, true);
