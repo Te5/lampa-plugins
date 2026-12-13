@@ -923,18 +923,24 @@
     }
 
     function addContinueMenuItem() {
+        var icon = '<svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="M8 5v14l11-7z"/></svg>';
+        var title = 'Продолжить просмотр';
+        try {
+            // Официальный способ Lampa: пункт попадает в конец левого меню и виден редактору меню
+            if (Lampa.Menu && typeof Lampa.Menu.addButton === 'function') {
+                var el = Lampa.Menu.addButton(icon, title, openContinueMenu);
+                if (el && el.attr) el.attr('data-action', 'smart_next_continue');
+                return;
+            }
+        } catch (e) {}
+
+        // Старые версии Lampa без Menu.addButton
         if (!window.$ || $('.menu [data-action="smart_next_continue"]').length) return;
         var item = $('<li class="menu__item selector" data-action="smart_next_continue">' +
-            '<div class="menu__ico"><svg viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">' +
-            '<path d="M8 5v14l11-7z"/></svg></div>' +
-            '<div class="menu__text">Продолжить просмотр</div></li>');
+            '<div class="menu__ico">' + icon + '</div><div class="menu__text">' + title + '</div></li>');
         item.on('hover:enter', openContinueMenu);
         var list = $('.menu .menu__list').eq(0);
-        if (!list.length) return;
-        // Ставим вторым пунктом, сразу после «Главная»
-        var first = list.children().eq(0);
-        if (first.length) first.after(item);
-        else list.append(item);
+        if (list.length) list.append(item);
     }
 
     /* ---------------- Пульт ---------------- */
