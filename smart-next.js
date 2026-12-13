@@ -17,7 +17,12 @@
     window.smart_next_plugin_loaded = true;
 
     var CONFIG = {
-        NEXT_DEFAULT_TIME: 60,      // За сколько секунд до конца предлагать следующую серию (меняется в настройках)
+        NEXT_DEFAULT_TIME: 40,      // За сколько секунд до конца предлагать следующую серию, пока сериал не изучен (настройка)
+        NEXT_MIN_TIME: 12,          // Изученное время показа не бывает меньше
+        NEXT_MAX_TIME: 180,         // ...и больше
+        NEXT_LEAD: 5,               // Кнопка появляется на 5 с раньше, чем ты обычно её нажимаешь
+        NEXT_BACK_SHIFT: 15,        // Скрыл кнопку кнопкой Back — в следующий раз покажем на 15 с позже
+        AUTO_NEXT_DEFAULT: 15,      // Обратный отсчёт до автозапуска следующей серии (0 = выключен, настройка)
         INTRO_MIN_TIME: 3,          // С какой секунды показывать «Пропустить заставку», пока сериал не изучен
         INTRO_MAX_WINDOW: 240,      // До какой секунды показывать, пока сериал не изучен
         INTRO_MARGIN: 20,           // Изученный сериал: кнопка видна за 20 с до самого раннего начала заставки и 20 с после позднего
@@ -34,7 +39,8 @@
 
     var SETTING_PRELOAD = 'smart_next_preload';
     var SETTING_PRELOAD_TIME = 'smart_next_preload_time';
-    var SETTING_NEXT_TIME = 'smart_next_next_time';
+    var SETTING_NEXT_TIME = 'smart_next_next_left';
+    var SETTING_AUTO_NEXT = 'smart_next_auto_next';
 
     var STORAGE_KEY = 'smart_next_prefs_v2';
 
@@ -57,6 +63,7 @@
             introDismissed: false,
             introSkipped: false,    // true = больше не предлагать и не обучаться в этом эпизоде
             nextDismissed: false,
+            nextShownPos: null,     // позиция в серии, когда появилась кнопка (от неё считается отсчёт)
             preloadTriggered: false,
             lastTime: 0,
             seekFrom: null,         // позиция, с которой началась текущая серия перемоток
@@ -224,9 +231,36 @@
         return v === true || v === 'true';
     }
 
+    // Когда показывать «Следующая серия»: изученное для сериала значение, иначе настройка
     function getNextTime() {
+        var learned = parseInt(getShowPref(currentShowId).nextLeft, 10);
+        if (learned > 0) return learned;
         var v = parseInt(readSetting(SETTING_NEXT_TIME, CONFIG.NEXT_DEFAULT_TIME), 10);
         return v > 0 ? v : CONFIG.NEXT_DEFAULT_TIME;
+    }
+
+    function getAutoNext() {
+        var v = parseInt(readSetting(SETTING_AUTO_NEXT, CONFIG.AUTO_NEXT_DEFAULT), 10);
+        return v >= 0 ? v : CONFIG.AUTO_NEXT_DEFAULT;
+    }
+
+    function clampNext(v) {
+        return Math.round(Math.max(CONFIG.NEXT_MIN_TIME, Math.min(CONFIG.NEXT_MAX_TIME, v)));
+    }
+
+    // Нажал OK, когда до конца оставалось remaining: в следующий раз показываем чуть раньше этого момента.
+    // Усредняем с прошлым значением, чтобы одна случайная серия не сбивала всё.
+    function learnNextPressed(remaining) {
+        if (!currentShowId || !(remaining > 0)) return;
+        var target = remaining + CONFIG.NEXT_LEAD;
+        var old = parseInt(getShowPref(currentShowId).nextLeft, 10);
+        saveShowPref(currentShowId, 'nextLeft', clampNext(old > 0 ? (old + target) / 2 : target));
+    }
+
+    // Скрыл кнопку — значит, показали слишком рано
+    function learnNextDismissed() {
+        if (!currentShowId) return;
+        saveShowPref(currentShowId, 'nextLeft', clampNext(getNextTime() - CONFIG.NEXT_BACK_SHIFT));
     }
 
     function getPreloadTime() {
@@ -284,12 +318,25 @@
                 param: {
                     name: SETTING_NEXT_TIME,
                     type: 'select',
-                    values: { '20': '20 с', '30': '30 с', '45': '45 с', '60': '1 мин', '90': '1.5 мин', '120': '2 мин' },
+                    values: { '20': '20 с', '30': '30 с', '40': '40 с', '60': '1 мин', '90': '1.5 мин', '120': '2 мин' },
                     'default': String(CONFIG.NEXT_DEFAULT_TIME)
                 },
                 field: {
                     name: 'Кнопка «Следующая серия»',
-                    description: 'За сколько до конца серии её показывать'
+                    description: 'За сколько до конца показывать, пока сериал не изучен. Дальше подстраивается под то, когда ты её нажимаешь'
+                }
+            });
+            Lampa.SettingsApi.addParam({
+                component: 'smart_next',
+                param: {
+                    name: SETTING_AUTO_NEXT,
+                    type: 'select',
+                    values: { '0': 'Выключен', '10': '10 с', '15': '15 с', '20': '20 с', '30': '30 с' },
+                    'default': String(CONFIG.AUTO_NEXT_DEFAULT)
+                },
+                field: {
+                    name: 'Автозапуск следующей серии',
+                    description: 'Через сколько секунд после появления кнопки включить следующую серию самому. Back — отмена'
                 }
             });
             Lampa.SettingsApi.addParam({
@@ -318,24 +365,29 @@
 
     /* ---------------- Оверлей ---------------- */
 
+    var overlayLabel = null;
+    var overlayHint = null;
+    var overlayBar = null;
+
     function createOverlay() {
         if (overlayEl && document.body.contains(overlayEl)) return overlayEl;
         var el = document.createElement('div');
         el.id = 'lampa-smart-next-btn';
+        // Ненавязчивый вид: полупрозрачный фон, тонкая рамка, текст помельче
         el.style.cssText = [
             'position: fixed',
-            'right: 48px',
-            'bottom: 84px',
+            'right: 40px',
+            'bottom: 72px',
             'z-index: 99999',
-            'background: rgba(18, 18, 22, 0.92)',
-            'border: 2px solid #ffffff',
-            'border-radius: 10px',
-            'padding: 14px 22px',
-            'color: #ffffff',
+            'background: rgba(18, 18, 22, 0.55)',
+            'border: 1px solid rgba(255, 255, 255, 0.45)',
+            'border-radius: 8px',
+            'padding: 8px 14px',
+            'color: rgba(255, 255, 255, 0.92)',
             'font-family: sans-serif',
-            'font-size: 20px',
+            'font-size: 16px',
             'font-weight: 600',
-            'box-shadow: 0 8px 24px rgba(0,0,0,0.65)',
+            'overflow: hidden',
             'display: none',
             'align-items: center',
             'pointer-events: auto',
@@ -352,9 +404,16 @@
         var label = document.createElement('span');
         var hint = document.createElement('span');
         // flex-gap не поддерживается старыми Tizen, поэтому отступ через margin
-        hint.style.cssText = 'opacity:0.65;font-size:16px;margin-left:12px;';
+        hint.style.cssText = 'opacity:0.6;font-size:13px;margin-left:10px;';
+        // Полоска обратного отсчёта по нижнему краю кнопки
+        var bar = document.createElement('div');
+        bar.style.cssText = 'position:absolute;left:0;bottom:0;height:3px;width:0;background:rgba(255,255,255,0.75);';
         el.appendChild(label);
         el.appendChild(hint);
+        el.appendChild(bar);
+        overlayLabel = label;
+        overlayHint = hint;
+        overlayBar = bar;
 
         document.body.appendChild(el);
         overlayEl = el;
@@ -369,11 +428,13 @@
         if (promptMode && Date.now() - promptShownAt > 3000) hidePrompt();
     }, 1000);
 
-    function showPrompt(mode, labelText, keyHint) {
+    // progress: 0..1 — заполненность полоски отсчёта, null — без полоски
+    function showPrompt(mode, labelText, keyHint, progress) {
         promptShownAt = Date.now();
         var el = createOverlay();
-        el.firstChild.textContent = labelText;
-        el.lastChild.textContent = '[' + keyHint + ']';
+        overlayLabel.textContent = labelText;
+        overlayHint.textContent = '[' + keyHint + ']';
+        overlayBar.style.width = typeof progress === 'number' ? Math.round(Math.max(0, Math.min(1, progress)) * 100) + '%' : '0';
         if (el.style.display !== 'flex') el.style.display = 'flex';
         promptMode = mode;
     }
@@ -426,7 +487,16 @@
         seekForward(getIntroStep());
     }
 
-    function executeNextEpisode() {
+    // auto = true — сработал обратный отсчёт (не учимся на этом: ты ничего не нажимал)
+    function executeNextEpisode(auto) {
+        if (!auto) {
+            var video = getVideoEl();
+            // Нажал сразу, как кнопка появилась, — момент и так подходящий, не сдвигаем
+            var reactedAtOnce = ep.nextShownPos !== null && video && video.currentTime - ep.nextShownPos < 2;
+            if (video && video.duration && !isNaN(video.currentTime) && !reactedAtOnce) {
+                learnNextPressed(video.duration - video.currentTime);
+            }
+        }
         ep.nextDismissed = true;
         hidePrompt();
         if (hasNextEpisode()) Lampa.PlayerPlaylist.next();
@@ -661,6 +731,7 @@
                 handled = true;
             } else if (isBack) {
                 ep.nextDismissed = true;
+                learnNextDismissed();
                 hidePrompt();
                 handled = true;
             }
@@ -741,9 +812,23 @@
 
         // 2. Окно следующей серии
         if (remaining > 0 && remaining <= getNextTime() && !ep.nextDismissed && hasNextEpisode()) {
-            showPrompt('next', 'Следующая серия', 'OK');
+            if (ep.nextShownPos === null || current < ep.nextShownPos) ep.nextShownPos = current;
+
+            var auto = getAutoNext();
+            if (auto > 0) {
+                // Отсчёт идёт по времени воспроизведения: на паузе он тоже стоит
+                var left = auto - (current - ep.nextShownPos);
+                if (left <= 0) {
+                    executeNextEpisode(true);
+                    return;
+                }
+                showPrompt('next', 'Следующая серия через ' + Math.ceil(left), 'OK', 1 - left / auto);
+            } else {
+                showPrompt('next', 'Следующая серия', 'OK');
+            }
             return;
         }
+        ep.nextShownPos = null;
 
         if (promptMode) hidePrompt();
     }
